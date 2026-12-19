@@ -5,6 +5,7 @@
 #include <iostream>
 #include <chrono>
 #include <atomic>
+#include <mutex>
 
 thread_local long long node = 0;
 thread_local bool SEARCH_HELPER = false;
@@ -14,6 +15,21 @@ int get_search_completed_depth() { return lcd; }
 int LMR_TABLE[65][257];
 SearchOptions SEARCH_OPTIONS;
 std::atomic<bool> STOP_SEARCH{false};
+std::atomic<bool> PONDERING{false};
+namespace {
+// steady_clock ticks at ponderhit; 0 = no ponderhit in this search.
+std::atomic<std::chrono::steady_clock::rep> PONDERHIT_AT{0};
+}
+void start_search_clock_state(bool ponder) {
+    PONDERHIT_AT.store(0, std::memory_order_relaxed);
+    PONDERING.store(ponder, std::memory_order_release);
+}
+void ponderhit() {
+    if (!PONDERING.load(std::memory_order_relaxed)) return;
+    PONDERHIT_AT.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                       std::memory_order_relaxed);
+    PONDERING.store(false, std::memory_order_release);
+}
 std::atomic<long long> SEARCH_HELPER_NODE_COUNT{0};
 std::atomic<long long> NODE_LIMIT{-1};
 void request_stop_search() { STOP_SEARCH.store(true, std::memory_order_relaxed); }
@@ -21,10 +37,44 @@ void reset_stop_search() { STOP_SEARCH.store(false, std::memory_order_relaxed); 
 void set_search_node_limit(long long lim) { NODE_LIMIT.store(lim, std::memory_order_relaxed); }
 
 namespace {
+// ---- Feature switches: flip one to false and rebuild to A/B test it ----
+constexpr bool TT_CUT_IN_PV                   = false; // false: no TT cutoffs in PV nodes
+constexpr bool USE_IIR                        = true;  // internal iterative reduction
+constexpr bool USE_IMPROVING                  = true;  // "improving" flag (RFP / LMP / LMR)
+constexpr bool USE_LMR_HISTORY                = true;  // history + killer adjustment in LMR
+constexpr bool USE_INSUFFICIENT_MATERIAL_DRAW = true;  // return draw for insufficient material in negamax
+constexpr bool USE_FIFTY_MOVE_SCALING         = true;  // scale eval by (220 - halfmove) / 220
+constexpr bool USE_DRAW_RANDOMIZATION         = true;  // +/-1 draw-score randomization
+
 constexpr int MH = 8192;
-thread_local int hs[2][64][64]{};
-thread_local Move pvt[MAX_PLY][MAX_PLY];
-thread_local int pvl[MAX_PLY + 1];
+constexpr int PLY_SLOTS = MAX_PLY + 2;
+constexpr int SEV_NONE = -INF_SCORE;
+
+// History and killer tables live OUTSIDE the search threads so they survive across moves.
+constexpr int MAX_HEUR_THREADS = 64;
+struct HeurTables {
+    int hs[2][64][64]{};
+    std::pair<int, int> killers[MAX_PLY][2];
+    Move pvt[MAX_PLY][MAX_PLY]{};
+    int pvl[MAX_PLY + 1]{};
+
+    HeurTables() {
+        for (int ply = 0; ply < MAX_PLY; ++ply) {
+            killers[ply][0] = {-1, -1};
+            killers[ply][1] = {-1, -1};
+        }
+    }
+};
+HeurTables* g_heur[MAX_HEUR_THREADS] = {};
+std::mutex g_heur_mutex;
+thread_local HeurTables* H = nullptr;
+
+HeurTables* get_heur(int id) {
+    if (id < 0 || id >= MAX_HEUR_THREADS) id = 0;
+    std::lock_guard<std::mutex> lock(g_heur_mutex);
+    if (!g_heur[id]) g_heur[id] = new HeurTables();  // value-init: all zero
+    return g_heur[id];
+}
 
 thread_local Move rbm(-1, -1, -1);
 thread_local Move rht(-1, -1, -1);
@@ -38,10 +88,18 @@ struct OM {
 
 thread_local bool tmd = false;
 thread_local bool stp = false;
-thread_local std::chrono::steady_clock::time_point ddl;
+thread_local int hard_limit_ms = -1;
 thread_local std::chrono::steady_clock::time_point srt;
-thread_local Move exm[MAX_PLY]{};
-thread_local int dec[MAX_PLY]{};
+thread_local Move exm[PLY_SLOTS]{};
+thread_local int dec[PLY_SLOTS]{};
+thread_local int sev[PLY_SLOTS]{};   // static eval per ply (SEV_NONE if in check)
+
+// Time limits count from the search start, or from ponderhit if that is later.
+std::chrono::steady_clock::time_point clock_start() {
+    const std::chrono::steady_clock::time_point hit{std::chrono::steady_clock::duration(
+        PONDERHIT_AT.load(std::memory_order_relaxed))};
+    return std::max(srt, hit);
+}
 
 bool texp(bool fc = false) {
     if (!fc && (node & 1023) != 0) return false;
@@ -55,8 +113,9 @@ bool texp(bool fc = false) {
         STOP_SEARCH.store(true, std::memory_order_relaxed);
         return true;
     }
-    if (!tmd) return false;
-    if (std::chrono::steady_clock::now() < ddl) return false;
+    if (!tmd || PONDERING.load(std::memory_order_acquire)) return false;
+    if (std::chrono::steady_clock::now() <
+        clock_start() + std::chrono::milliseconds(hard_limit_ms)) return false;
     stp = true;
     return true;
 }
@@ -101,8 +160,33 @@ bool is_rep(int ply) {
     return false;
 }
 
+inline int draw_score() {
+    return USE_DRAW_RANDOMIZATION ? (1 - static_cast<int>((node & 1) * 2)) : 0;
+}
+
+inline int scale_eval(int ev) {
+    if (!USE_FIFTY_MOVE_SCALING) return ev;
+    const int hm = std::clamp(Board.HALF_MOVECOUNTER, 0, 220);
+    return ev * (220 - hm) / 220;
+}
+
+inline bool is_insufficient_material() {
+    if (Board.bitboard[WP] | Board.bitboard[WR] | Board.bitboard[WQ] |
+        Board.bitboard[BP] | Board.bitboard[BR] | Board.bitboard[BQ]) {
+        return false;
+    }
+    const uint64_t knights = Board.bitboard[WN] | Board.bitboard[BN];
+    const uint64_t bishops = Board.bitboard[WB] | Board.bitboard[BB];
+    if (knights) {
+        return !bishops && (knights & (knights - 1)) == 0;
+    }
+    constexpr uint64_t DARK_SQ = 0xAA55AA55AA55AA55ULL;
+    return (bishops & DARK_SQ) == 0 || (bishops & ~DARK_SQ) == 0;
+}
+
 inline int hsc(bool w, const Move& m) {
-    return hs[w ? 0 : 1][m.from_idx()][m.to_idx()];
+    if (!H) return 0;
+    return H->hs[w ? 0 : 1][m.from_idx()][m.to_idx()];
 }
 
 int scm(const Move& m, int ply, const Move& tt, bool cap, int& see) {
@@ -123,9 +207,9 @@ int scm(const Move& m, int ply, const Move& tt, bool cap, int& see) {
     } else {
         see = -INF_SCORE;
         sc = hsc(Board.WHITES_MOVE, m);
-        if (ply < MAX_PLY) {
+        if (H && ply < MAX_PLY) {
             for (int k = 0; k < 2; ++k) {
-                const auto& kl = KILLER_MOVES[ply][k];
+                const auto& kl = H->killers[ply][k];
                 if (m.from_idx() == kl.first && m.to_idx() == kl.second) {
                     sc += 10000 - k * 1000;
                 }
@@ -163,7 +247,8 @@ inline void pnx(std::array<OM, MoveList::CAPACITY>& om, size_t cnt, size_t idx) 
 }
 
 void uhs(bool w, const Move& m, int bns) {
-    int& sc = hs[w ? 0 : 1][m.from_idx()][m.to_idx()];
+    if (!H) return;
+    int& sc = H->hs[w ? 0 : 1][m.from_idx()][m.to_idx()];
     sc += bns - sc * std::abs(bns) / MH;
     sc = std::clamp(sc, -MH, MH);
 }
@@ -175,10 +260,22 @@ int move_ordering(const Move& m) {
     return scm(m, 0, Move(), cap, see);
 }
 
+// Clears the history tables of every search thread and the killers.
+// Call it only when no search is running (ucinewgame, bench start).
 void clear_search_heuristics() {
-    for (int c = 0; c < 2; ++c) {
-        for (int f = 0; f < 64; ++f) {
-            std::fill(hs[c][f], hs[c][f] + 64, 0);
+    {
+        std::lock_guard<std::mutex> lock(g_heur_mutex);
+        for (int t = 0; t < MAX_HEUR_THREADS; ++t) {
+            if (!g_heur[t]) continue;
+            for (int c = 0; c < 2; ++c) {
+                for (int f = 0; f < 64; ++f) {
+                    std::fill(g_heur[t]->hs[c][f], g_heur[t]->hs[c][f] + 64, 0);
+                }
+            }
+            for (int ply = 0; ply < MAX_PLY; ++ply) {
+                g_heur[t]->killers[ply][0] = {-1, -1};
+                g_heur[t]->killers[ply][1] = {-1, -1};
+            }
         }
     }
     for (int ply = 0; ply < MAX_PLY; ++ply) {
@@ -203,7 +300,7 @@ void initialize_LMR() {
 
 int quiscene(int al, int bt, int ply) {
     node++;
-    if (ply >= MAX_PLY) return nnue_evaluate();
+    if (ply >= MAX_PLY) return scale_eval(nnue_evaluate());
     if (texp()) return 0;
 
     uint64_t qk = get_key();
@@ -221,16 +318,18 @@ int quiscene(int al, int bt, int ply) {
     }
 
     bool ic = is_in_check(Board.WHITES_MOVE);
+    int raw_ev = -INF_SCORE;
     int ev = -INF_SCORE;
     if (!ic) {
-        ev = (htt && qe.eval != TT_NO_EVAL)
-                 ? static_cast<int>(qe.eval)
-                 : nnue_evaluate();
+        raw_ev = (htt && qe.eval != TT_NO_EVAL)
+                     ? static_cast<int>(qe.eval)
+                     : nnue_evaluate();
+        ev = scale_eval(raw_ev);
     }
     const int oa = al;
     if (!ic) {
         if (ev >= bt) {
-            store(qk, 0, score_to_tt(ev, ply), TT_LOWER, Move(), ev);
+            store(qk, 0, score_to_tt(ev, ply), TT_LOWER, Move(), raw_ev);
             return ev;
         }
         al = std::max(al, ev);
@@ -245,7 +344,7 @@ int quiscene(int al, int bt, int ply) {
     if (ms.empty()) {
         if (ic) return -MATE_SCORE + ply;
         store(qk, 0, score_to_tt(al, ply),
-              al > oa ? TT_EXACT : TT_UPPER, Move(), ev);
+              al > oa ? TT_EXACT : TT_UPPER, Move(), raw_ev);
         return al;
     }
 
@@ -253,7 +352,7 @@ int quiscene(int al, int bt, int ply) {
     omv(ms, om, ply, ttm);
     Move bm(-1, -1, -1);
     int bsc = ic ? -INF_SCORE : ev;
-    const int se_ev = ic ? TT_NO_EVAL : ev;
+    const int se_ev = ic ? TT_NO_EVAL : raw_ev;
 
     for (size_t i = 0; i < ms.size(); ++i) {
         pnx(om, ms.size(), i);
@@ -288,26 +387,28 @@ int quiscene(int al, int bt, int ply) {
 
 int negamax(int dp, int al, int bt, int ply, bool an, int ext) {
     const bool rt = (ply == 0);
+    if (ply >= MAX_PLY) {
+        node += 1;
+        return scale_eval(nnue_evaluate());
+    }
     const bool exn = exm[ply].is_valid();
-    if (!exn) pvl[ply] = ply;
+    if (!exn && H) H->pvl[ply] = ply;
 
     node += 1;
-    if (ply >= MAX_PLY) 
-    // return quiscene(al,bt,0);
-    return nnue_evaluate();
     if (texp()) return 0;
 
     if (!rt && !exn) {
         al = std::max(al, -MATE_SCORE + ply);
         bt = std::min(bt, MATE_SCORE - ply - 1);
         if (al >= bt) return al;
-        if (is_rep(ply)) return 0;
-        if (Board.HALF_MOVECOUNTER >= 100 && !is_in_check(Board.WHITES_MOVE)) return 0;
+        if (is_rep(ply)) return draw_score();
+        if (Board.HALF_MOVECOUNTER >= 100 && !is_in_check(Board.WHITES_MOVE)) return draw_score();
+        if (USE_INSUFFICIENT_MATERIAL_DRAW && is_insufficient_material()) return draw_score();
     }
-    if (dp <= 0) 
-    return quiscene(al, bt, ply);
-    // return fast_board_evaluation(al, bt);
+    if (dp <= 0)
+        return quiscene(al, bt, ply);
 
+    const bool pvn = (bt - al != 1);
     const int oa = al;
     const int ob = bt;
     Move bm(-1, -1, -1);
@@ -317,7 +418,7 @@ int negamax(int dp, int al, int bt, int ply, bool an, int ext) {
     bool htt = probe(key, te);
     if (htt && !exn) {
         ttm = te.best_move();
-        if (!rt) {
+        if (!rt && (TT_CUT_IN_PV || !pvn)) {
             int td = te.depth;
             int ts = score_from_tt(te.score, ply);
             int tf = te.flag();
@@ -330,6 +431,9 @@ int negamax(int dp, int al, int bt, int ply, bool an, int ext) {
     }
     if (rt && rht.is_valid()) ttm = rht;
 
+    // Internal iterative reduction: no hash move -> search a bit shallower.
+    if (USE_IIR && !exn && dp >= 4 && !ttm.is_valid()) --dp;
+
     MoveList ms = genrate_all_legal_list(Board.WHITES_MOVE);
     const bool ic = is_in_check(Board.WHITES_MOVE);
     if (ms.empty()) {
@@ -338,21 +442,32 @@ int negamax(int dp, int al, int bt, int ply, bool an, int ext) {
     }
     if (exn && ms.size() == 1 && ms[0] == exm[ply]) return al;
 
-    const bool pvn = (bt - al != 1);
     const bool fn = !rt && !exn && SEARCH_OPTIONS.use_futility_pruning &&
                     !ic && !pvn && dp <= 3 && bt < MATE_SCORE - 1000;
-    const bool ne = fn || (!rt && !exn && SEARCH_OPTIONS.use_null_move && dp >= 3);
+
+    // Static eval (raw value is cached in TT; halfmove scaling is applied on use).
+    int raw_se = TT_NO_EVAL;
     int se = TT_NO_EVAL;
-    if (ne) {
-        if (htt && te.eval != TT_NO_EVAL) {
-            se = static_cast<int>(te.eval);
+    bool improving = true;  // unknown -> treated as improving (no extra pruning)
+    if (!exn) {
+        if (!ic) {
+            raw_se = (htt && te.eval != TT_NO_EVAL)
+                         ? static_cast<int>(te.eval)
+                         : nnue_evaluate();
+            se = scale_eval(raw_se);
+            sev[ply] = se;
+            if (ply >= 2 && sev[ply - 2] != SEV_NONE) {
+                improving = se > sev[ply - 2];
+            }
         } else {
-            se = nnue_evaluate();
+            sev[ply] = SEV_NONE;
         }
     }
 
-    if (fn && se - SEARCH_OPTIONS.futility_margin * dp >= bt) {
-        return se;
+    if (fn) {
+        int fm = SEARCH_OPTIONS.futility_margin * dp;
+        if (USE_IMPROVING && improving) fm -= SEARCH_OPTIONS.futility_margin / 2;
+        if (se - fm >= bt) return se;
     }
 
     if (!rt && !exn && SEARCH_OPTIONS.use_null_move && dp >= 3 && !ic &&
@@ -387,9 +502,9 @@ int negamax(int dp, int al, int bt, int ply, bool an, int ext) {
         ++mn;
         const bool qt = !o.cap && m.promotion() == -1;
         bool km = false;
-        if (ply < MAX_PLY) {
+        if (H && ply < MAX_PLY) {
             for (int k = 0; k < 2; ++k) {
-                const auto& kl = KILLER_MOVES[ply][k];
+                const auto& kl = H->killers[ply][k];
                 if (m.from_idx() == kl.first && m.to_idx() == kl.second) {
                     km = true;
                     break;
@@ -403,10 +518,12 @@ int negamax(int dp, int al, int bt, int ply, bool an, int ext) {
                 !itm && !km && !gchk(m.from_idx(), m.to_idx(), side)) {
                 continue;
             }
+            int lmp_limit = (dp == 1 ? 6 : (dp == 2 ? 10 : 14));
+            if (USE_IMPROVING && improving) lmp_limit += lmp_limit / 2;
             if (SEARCH_OPTIONS.use_late_move_pruning &&
                 !ic && !pvn && dp <= 3 && qt && !itm && !km &&
                 !gchk(m.from_idx(), m.to_idx(), side) &&
-                mn > (dp == 1 ? 6 : (dp == 2 ? 10 : 14))) {
+                mn > lmp_limit) {
                 continue;
             }
         }
@@ -439,6 +556,8 @@ int negamax(int dp, int al, int bt, int ply, bool an, int ext) {
             }
         }
 
+        const int mh = qt ? hsc(side, m) : 0;  // history score, read before the move is made
+
         make_move(m.from_idx(), m.to_idx(), side, m.promotion(), false);
         int sc;
         int cd = dp - 1;
@@ -464,6 +583,12 @@ int negamax(int dp, int al, int bt, int ply, bool an, int ext) {
                 rd = LMR_TABLE[std::min(dp, 64)][std::min(mn, 256)];
                 if (dp >= 5 && mn >= 6) ++rd;
                 if (pvn && rd > 0) --rd;
+                if (USE_IMPROVING && !improving) ++rd;
+                if (USE_LMR_HISTORY) {
+                    if (km) --rd;
+                    rd -= std::clamp(mh / 4096, -1, 1);
+                }
+                rd = std::max(0, rd);
                 rd = std::min(rd, std::max(0, cd - 1));
             }
             sc = -negamax(cd - rd, -al - 1, -al, ply + 1, true, ce);
@@ -488,21 +613,23 @@ int negamax(int dp, int al, int bt, int ply, bool an, int ext) {
             bsc = sc;
             bm = m;
             if (rt) rbm = m;
-            pvt[ply][ply] = m;
-            const int cl = pvl[ply + 1];
-            for (int nx = ply + 1; nx < cl; ++nx) pvt[ply][nx] = pvt[ply + 1][nx];
-            pvl[ply] = std::max(ply + 1, cl);
+            if (H) {
+                H->pvt[ply][ply] = m;
+                const int cl = H->pvl[ply + 1];
+                for (int nx = ply + 1; nx < cl; ++nx) H->pvt[ply][nx] = H->pvt[ply + 1][nx];
+                H->pvl[ply] = std::max(ply + 1, cl);
+            }
         }
         al = std::max(al, sc);
         if (al >= bt) {
             if (qt) {
                 uhs(side, m, hb);
                 for (size_t j = 0; j < sqc; ++j) uhs(side, sq[j], -hb / 2);
-                if (ply < MAX_PLY) {
+                if (H && ply < MAX_PLY) {
                     const std::pair<int, int> np{m.from_idx(), m.to_idx()};
-                    if (KILLER_MOVES[ply][0] != np) {
-                        KILLER_MOVES[ply][1] = KILLER_MOVES[ply][0];
-                        KILLER_MOVES[ply][0] = np;
+                    if (H->killers[ply][0] != np) {
+                        H->killers[ply][1] = H->killers[ply][0];
+                        H->killers[ply][0] = np;
                     }
                 }
             }
@@ -516,7 +643,7 @@ int negamax(int dp, int al, int bt, int ply, bool an, int ext) {
     if (bsc <= oa) fl = TT_UPPER;
     else if (bsc >= ob) fl = TT_LOWER;
     else fl = TT_EXACT;
-    store(key, dp, score_to_tt(bsc, ply), fl, bm, se);
+    store(key, dp, score_to_tt(bsc, ply), fl, bm, raw_se);
     return bsc;
 }
 
@@ -537,11 +664,13 @@ inline bool hskip(int it) {
 }
 }
 
-std::pair<Move, int> find_best_move(int dp, int tms, bool adv) {
+std::pair<Move, int> find_best_move(int dp, int tms, bool adv, int soft_ms) {
     NnueSearchScope nsc;
-    for (int ply = 0; ply < MAX_PLY; ++ply) {
+    H = get_heur(SEARCH_HELPER ? SEARCH_THREAD_ID : 0);
+    for (int ply = 0; ply < PLY_SLOTS; ++ply) {
         exm[ply] = Move(-1, -1, -1);
         dec[ply] = 0;
+        sev[ply] = SEV_NONE;
     }
     if (adv) new_tt_generation();
     node = 0;
@@ -550,18 +679,21 @@ std::pair<Move, int> find_best_move(int dp, int tms, bool adv) {
     srt = std::chrono::steady_clock::now();
     const bool tmd_f = tms > 0;
     tmd = false;
-    if (tmd_f) ddl = srt + std::chrono::milliseconds(tms);
+    hard_limit_ms = tms;
 
     MoveList rm = genrate_all_legal_list(Board.WHITES_MOVE);
     if (rm.empty()) return {Move(-1, -1, -1), 0};
 
     Move bm = rm[0];
-    int bsc = nnue_evaluate();
+    int bsc = scale_eval(nnue_evaluate());
     rht = Move(-1, -1, -1);
     rbm = Move(-1, -1, -1);
 
-    const int mi = SEARCH_HELPER ? std::min(dp + HELPER_EXTRA_DEPTH, MAX_PLY - 8) : dp;
+    int mi = SEARCH_HELPER ? std::min(dp + HELPER_EXTRA_DEPTH, MAX_PLY - 8) : dp;
+    // Only one legal move under a clock: no point burning time.
+    if (!SEARCH_HELPER && tmd_f && rm.size() == 1) mi = std::min(mi, 6);
     bool hs_sc = false;
+    int stable = 0;  // consecutive iterations with an unchanged best move
 
     for (int i = 1; i <= mi; ++i) {
         if (hskip(i)) {
@@ -576,6 +708,8 @@ std::pair<Move, int> find_best_move(int dp, int tms, bool adv) {
                          i >= SEARCH_OPTIONS.aspiration_depth && hs_sc;
         int al = asp ? bsc - aw : -INF_SCORE;
         int bt = asp ? bsc + aw : INF_SCORE;
+        const Move bm_before = bm;
+        bool soft_stop = false;
 
         while (true) {
             rbm = Move(-1, -1, -1);
@@ -597,13 +731,19 @@ std::pair<Move, int> find_best_move(int dp, int tms, bool adv) {
                 continue;
             }
 
+            const bool had_prev = hs_sc;
+            const int prev_sc = bsc;
             bsc = sc;
             hs_sc = true;
             lcd = i;
+            bool changed = false;
             if (rbm.is_valid()) {
+                changed = had_prev && !(rbm == bm_before);
                 bm = rbm;
                 rht = bm;
             }
+            if (changed) stable = 0;
+            else ++stable;
 
             if (!SEARCH_HELPER) {
                 const auto now = std::chrono::steady_clock::now();
@@ -623,11 +763,12 @@ std::pair<Move, int> find_best_move(int dp, int tms, bool adv) {
                           << " time " << ms
                           << " nps " << nps
                           << " pv ";
-                for (int pv = 0; pv < pvl[0]; ++pv) {
+                for (int pv = 0; pv < H->pvl[0]; ++pv) {
                     if (pv > 0) std::cout << " ";
-                    std::cout << idx_to_sq(pvt[0][pv].from_idx())
-                              << idx_to_sq(pvt[0][pv].to_idx());
-                    const int pr = pvt[0][pv].promotion();
+                    const Move pvm = H->pvt[0][pv];
+                    std::cout << idx_to_sq(pvm.from_idx())
+                              << idx_to_sq(pvm.to_idx());
+                    const int pr = pvm.promotion();
                     if (pr >= 0) {
                         const int pc = pr % 6;
                         if (pc == WQ) std::cout << 'q';
@@ -637,13 +778,31 @@ std::pair<Move, int> find_best_move(int dp, int tms, bool adv) {
                     }
                 }
                 std::cout << std::endl;
+
+                // Soft time limit: decide whether to start another iteration.
+                if (tmd_f && soft_ms > 0 && !PONDERING.load(std::memory_order_acquire)) {
+                    const long long spent = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now - clock_start()).count();
+                    double f = 1.0;
+                    if (stable >= 8) f = 0.70;
+                    else if (stable >= 4) f = 0.85;
+                    if (changed) f *= 1.40;
+                    if (had_prev && prev_sc - sc > 20) f *= 1.30;
+                    f = std::min(f, 2.0);
+                    if (static_cast<double>(spent) >= soft_ms * f) soft_stop = true;
+                }
             }
             break;
         }
-        if (stp) break;
+        if (stp || soft_stop) break;
     }
     tmd = false;
     return {bm, bsc};
+}
+
+Move get_ponder_move(const Move& best) {
+    if (!H || H->pvl[0] < 2 || !(H->pvt[0][0] == best)) return Move(-1, -1, -1);
+    return H->pvt[0][1];
 }
 
 long long get_search_node_count() {

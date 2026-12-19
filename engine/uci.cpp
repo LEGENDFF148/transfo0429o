@@ -20,20 +20,55 @@ HANDLE search_thread = nullptr;
 std::thread search_thread;
 #endif
 std::atomic<bool> search_thread_running{false};
+int move_overhead_ms = 30;
 
 struct SearchThreadArgs {
     int depth;
     int time_limit_ms;
+    int soft_time_ms;
     long long node_limit;
     int threads;
     board root_board;
+    bool infinite;
 };
+
+std::string move_to_uci(const Move& move) {
+    std::string text = idx_to_sq(move.from_idx()) + idx_to_sq(move.to_idx());
+    const int promotion = move.promotion();
+    if (promotion == WQ || promotion == BQ) text += 'q';
+    else if (promotion == WR || promotion == BR) text += 'r';
+    else if (promotion == WB || promotion == BB) text += 'b';
+    else if (promotion == WN || promotion == BN) text += 'n';
+    return text;
+}
+
+// The reply to ponder on: from the PV, else from the hash table.
+// Only a legal move is returned.
+Move find_ponder_move(const Move& best) {
+    const Move from_pv = get_ponder_move(best);
+    make_move(best.from_idx(), best.to_idx(), Board.WHITES_MOVE, best.promotion(), false);
+    MoveList replies = genrate_all_legal_list(Board.WHITES_MOVE);
+    auto is_legal = [&](const Move& move) {
+        for (size_t i = 0; i < replies.size(); ++i)
+            if (replies[i] == move) return true;
+        return false;
+    };
+    Move reply(-1, -1, -1);
+    TTEntry entry;
+    if (from_pv.is_valid() && is_legal(from_pv)) {
+        reply = from_pv;
+    } else if (probe(get_key(), entry)) {
+        const Move from_tt = entry.best_move();
+        if (from_tt.is_valid() && is_legal(from_tt)) reply = from_tt;
+    }
+    undo_move();
+    return reply;
+}
 
 void perform_search(const SearchThreadArgs& args) {
     const auto smp_start = std::chrono::steady_clock::now();
     const board& root_board = args.root_board;
     Board = root_board;
-    clear_search_heuristics();
     new_tt_generation();
     SEARCH_HELPER_NODE_COUNT.store(0);
     set_search_node_limit(args.node_limit);
@@ -49,9 +84,8 @@ void perform_search(const SearchThreadArgs& args) {
                 SEARCH_HELPER = true;
                 SEARCH_THREAD_ID = thread_id;
                 Board = root_board;
-                clear_search_heuristics();
                 const auto result = find_best_move(
-                    args.depth, args.time_limit_ms, false);
+                    args.depth, args.time_limit_ms, false, -1);
                 helper_moves[thread_id] = result.first;
                 helper_scores[thread_id] = result.second;
                 helper_depths[thread_id] = get_search_completed_depth();
@@ -62,11 +96,17 @@ void perform_search(const SearchThreadArgs& args) {
     }
 
     SEARCH_HELPER = false;
-    auto result = find_best_move(args.depth, args.time_limit_ms, false);
+    auto result = find_best_move(args.depth, args.time_limit_ms, false, args.soft_time_ms);
     Move best_move = result.first;
     helper_moves[0] = best_move;
     helper_scores[0] = result.second;
     helper_depths[0] = get_search_completed_depth();
+    // UCI: no bestmove while pondering or in "go infinite", even if the search
+    // has finished. This must stay before the stop/reset of the helpers below.
+    while ((args.infinite || PONDERING.load(std::memory_order_acquire)) &&
+           !STOP_SEARCH.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     if (!helpers.empty()) request_stop_search();
     for (auto& helper : helpers) helper.join();
     if (!helpers.empty()) reset_stop_search();
@@ -125,15 +165,10 @@ void perform_search(const SearchThreadArgs& args) {
     if (!best_move.is_valid()) {
         std::cout << "bestmove 0000" << std::endl;
     } else {
-        std::string fromsq = idx_to_sq(best_move.from_idx());
-        std::string tosq = idx_to_sq(best_move.to_idx());
-        const int promotion = best_move.promotion();
-        std::string promotion_char;
-        if (promotion == WQ || promotion == BQ) promotion_char = "q";
-        else if (promotion == WR || promotion == BR) promotion_char = "r";
-        else if (promotion == WB || promotion == BB) promotion_char = "b";
-        else if (promotion == WN || promotion == BN) promotion_char = "n";
-        std::cout << "bestmove " << fromsq << tosq << promotion_char << std::endl;
+        std::cout << "bestmove " << move_to_uci(best_move);
+        const Move reply = find_ponder_move(best_move);
+        if (reply.is_valid()) std::cout << " ponder " << move_to_uci(reply);
+        std::cout << std::endl;
     }
     search_thread_running.store(false);
 }
@@ -188,6 +223,7 @@ void stop_and_join_search() {
         request_stop_search();
         join_search_thread();
     }
+    start_search_clock_state(false);
 }
 
 long long read_go_value(std::istringstream& input) {
@@ -205,7 +241,7 @@ int bounded_time_budget(long long milliseconds) {
         INT_MAX, std::max(1LL, milliseconds)));
 }
 
-int calculate_time_budget_ms(
+std::pair<int, int> calculate_time_limits_ms(
     bool white_to_move,
     long long white_time,
     long long black_time,
@@ -215,13 +251,26 @@ int calculate_time_budget_ms(
 ) {
     const long long remaining = white_to_move ? white_time : black_time;
     const long long increment = white_to_move ? white_increment : black_increment;
-    if (remaining < 0) return -1;
+    if (remaining < 0) return {-1, -1};
 
-    const long long reserve = std::min(100LL, std::max(5LL, remaining / 20));
-    const long long available = std::max(1LL, remaining - reserve);
-    const long long divisor = moves_to_go > 0 ? moves_to_go : 30;
-    const long long target = remaining / divisor + std::max(0LL, increment) * 3 / 4;
-    return bounded_time_budget(std::min(available, std::max(1LL, target)));
+    const long long avail = std::max(1LL, remaining - move_overhead_ms);
+    const long long inc = std::max(0LL, increment);
+    long long budget;
+    if (moves_to_go > 0) {
+        budget = avail / moves_to_go + inc * 3 / 4;
+        if (moves_to_go == 1) budget = avail;
+    } else {
+        budget = avail / 25 + inc * 3 / 4;
+    }
+    budget = std::clamp(budget, 1LL, avail);
+
+    const long long hard_cap = std::max(1LL, avail * 9 / 10);
+    const long long soft_cap = (moves_to_go == 1) ? hard_cap : std::max(1LL, avail * 3 / 4);
+    const int hard_ms = bounded_time_budget(std::min(hard_cap, std::max(1LL, budget * 5 / 2)));
+    const long long raw_soft = (moves_to_go == 1) ? (budget * 7 / 10) : (budget / 2);
+    int soft_ms = bounded_time_budget(std::min(soft_cap, std::max(1LL, raw_soft)));
+    if (soft_ms > hard_ms) soft_ms = hard_ms;
+    return {soft_ms, hard_ms};
 }
 
 bool parse_option_value(const std::string& text, int& value) {
@@ -239,7 +288,10 @@ void print_uci_options() {
               << " min 1 max 64" << std::endl;
     std::cout << "option name ThreadVoting type check default "
               << (SEARCH_OPTIONS.thread_voting ? "true" : "false") << std::endl;
+    std::cout << "option name Move Overhead type spin default " << move_overhead_ms
+              << " min 0 max 5000" << std::endl;
     std::cout << "option name Clear Hash type button" << std::endl;
+    std::cout << "option name Ponder type check default false" << std::endl;
     std::cout << "option name UseNullMove type check default " << (SEARCH_OPTIONS.use_null_move ? "true" : "false") << std::endl;
     std::cout << "option name UseLMR type check default " << (SEARCH_OPTIONS.use_lmr ? "true" : "false") << std::endl;
     std::cout << "option name UseFutilityPruning type check default " << (SEARCH_OPTIONS.use_futility_pruning ? "true" : "false") << std::endl;
@@ -299,6 +351,10 @@ void handle_setoption(const std::string& command) {
         resize_tt(static_cast<size_t>(parsed));
         return;
     }
+    if (name == "Ponder") {
+        // Nothing to store: the GUI decides when to send "go ponder".
+        return;
+    }
     if (name == "UseNNUE") {
         if (value != "true" && value != "false") {
             std::cout << "info string invalid boolean value for UseNNUE" << std::endl;
@@ -351,6 +407,8 @@ void handle_setoption(const std::string& command) {
         option = &SEARCH_OPTIONS.lmr_scale_percent; minimum = 25; maximum = 300;
     } else if (name == "Threads") {
         option = &SEARCH_OPTIONS.threads; minimum = 1; maximum = 64;
+    } else if (name == "Move Overhead") {
+        option = &move_overhead_ms; minimum = 0; maximum = 5000;
     } else if (name == "NullMoveReduction") {
         option = &SEARCH_OPTIONS.null_move_reduction; minimum = 1; maximum = 5;
     } else if (name == "FutilityMargin") {
@@ -531,12 +589,14 @@ void uci_loop() {
         } else if (command == "stop") {
             request_stop_search();
         } else if (command == "ponderhit") {
+            ponderhit();
         } else if (command == "quit") {
             request_stop_search();
             if (search_thread_joinable()) join_search_thread();
             break;
         }
     }
+    stop_and_join_search();  // stdin closed without "quit"
 }
 
 void handle_position(const std::string& command) {
@@ -640,6 +700,7 @@ void handle_go(const std::string& command) {
     bool depth_given = false;
     bool clock_given = false;
     bool infinite = false;
+    bool ponder = false;
     bool perft_mode = false;
     int perft_depth = 0;
 
@@ -667,8 +728,10 @@ void handle_go(const std::string& command) {
             move_time = read_go_value(iss);
         } else if (token == "nodes") {
             node_limit = read_go_value(iss);
-        } else if (token == "infinite" || token == "ponder") {
+        } else if (token == "infinite") {
             infinite = true;
+        } else if (token == "ponder") {
+            ponder = true;
         } else if (token == "perft") {
             const long long value = read_go_value(iss);
             if (value >= 0) {
@@ -679,13 +742,15 @@ void handle_go(const std::string& command) {
     }
 
     int time_limit_ms = -1;
+    int soft_time_ms = -1;
     if (move_time >= 0) {
-        const long long reserve = std::min(50LL, std::max(2LL, move_time / 20));
-        time_limit_ms = bounded_time_budget(move_time - reserve);
+        time_limit_ms = bounded_time_budget(move_time - move_overhead_ms);
     } else if (clock_given) {
-        time_limit_ms = calculate_time_budget_ms(
+        const auto limits = calculate_time_limits_ms(
             Board.WHITES_MOVE, white_time, black_time,
             white_increment, black_increment, moves_to_go);
+        soft_time_ms = limits.first;
+        time_limit_ms = limits.second;
     }
     if (time_limit_ms > 0 && !depth_given) depth = MAX_PLY - 2;
     if (perft_mode) {
@@ -703,17 +768,21 @@ void handle_go(const std::string& command) {
         std::cout << "Nodes " << total << std::endl;
         return;
     }
-    if (infinite) time_limit_ms = -1;
-    if (node_limit >= 0) depth = MAX_PLY - 2;
+    if (infinite) {
+        time_limit_ms = -1;
+        soft_time_ms = -1;
+    }
+    if (node_limit >= 0 || ((infinite || ponder) && !depth_given)) depth = MAX_PLY - 2;
 
     if (search_thread_joinable()) {
         request_stop_search();
         join_search_thread();
     }
     reset_stop_search();
+    start_search_clock_state(ponder);
     search_thread_running.store(true);
     if (!start_search_thread(SearchThreadArgs{
-            depth, time_limit_ms, node_limit, SEARCH_OPTIONS.threads, Board})) {
+            depth, time_limit_ms, soft_time_ms, node_limit, SEARCH_OPTIONS.threads, Board, infinite})) {
         search_thread_running.store(false);
         std::cout << "info string failed to start search thread" << std::endl;
         std::cout << "bestmove 0000" << std::endl;
